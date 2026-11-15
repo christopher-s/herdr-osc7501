@@ -108,6 +108,165 @@ def _message_text(text, limit=_MSG_LIMIT) -> str | None:
     return line[:limit] or None
 
 
+# --- Activity: bounded canonical reads over an already-live connection -----
+
+def _activity_identity(cli) -> tuple | None:
+    try:
+        conn = cli._session_db.connection
+        sid = cli.session_id
+        state = conn.states.get(sid)
+        profile = state.info.get("profile_id") if state else None
+        if not isinstance(sid, str) or not sid or not isinstance(profile, str) or not profile:
+            return None
+        return (id(cli), id(conn), profile, sid, conn.epoch)
+    except (AttributeError, TypeError):
+        return None
+
+
+def _activity_parse_interest(text: str, term: str, now: float) -> dict | None:
+    try:
+        if not re.fullmatch(r"t[0-9a-z]+", term) or len(text.encode("utf-8")) > 4096:
+            return None
+        value = json.loads(text)
+        expiry = value.get("expires_at")
+        if (value.get("v") != 1 or value.get("term") != term
+                or not isinstance(value.get("request_id"), str) or not 0 < len(value["request_id"]) <= 128
+                or type(expiry) not in (int, float) or not now < expiry <= now + 8):
+            return None
+        generation = value.get("expected_generation")
+        if generation is not None and (not isinstance(generation, str) or len(generation) > 128):
+            return None
+        selected = value.get("selected")
+        if selected is not None and (not isinstance(selected, dict)
+                or selected.get("kind") not in {"subagent", "process"}
+                or not isinstance(selected.get("id"), str) or not 0 < len(selected["id"]) <= 256):
+            return None
+        return value
+    except (ValueError, TypeError, AttributeError, UnicodeError):
+        return None
+
+
+def _activity_read_live(connection, identity: tuple, interest: dict, method: str,
+                        params: dict, timeout: float = 1.0) -> dict:
+    import asyncio
+    deadline = time.monotonic() + min(timeout, 1.0)
+    live = getattr(connection, "_live", None)
+    loop = getattr(connection, "loop", None)
+
+    def valid():
+        return (_activity_identity(_active_cli) == identity
+                and getattr(connection, "_live", None) is live and live is not None
+                and time.time() < interest["expires_at"] and time.monotonic() < deadline)
+
+    if loop is None or not loop.is_running() or not valid():
+        raise RuntimeError("unavailable")
+
+    async def read():
+        if not valid():
+            raise RuntimeError("unavailable")
+        remaining = deadline - time.monotonic()
+        async with asyncio.timeout(remaining):
+            assert live is not None
+            result = await live[0].rpc(method, _timeout=remaining, **params)
+        if not valid():
+            raise RuntimeError("unavailable")
+        return result
+
+    coro = read()
+    try:
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
+    except Exception:
+        coro.close()
+        raise RuntimeError("unavailable") from None
+    try:
+        return future.result(max(0, deadline - time.monotonic()))
+    except Exception:
+        future.cancel()
+        raise
+
+
+def _activity_live_state(value) -> str | None:
+    state = str(value or "unknown").lower().replace("-", "_")
+    if state in {"succeeded", "failed", "interrupted", "cancelled", "canceled", "completed", "done", "waiting_to_resume"}:
+        return None
+    return state if state in {"pending", "starting", "running", "cancel_requested"} else "unknown"
+
+
+def _activity_lines(text: str) -> tuple[list[str], bool]:
+    if not isinstance(text, str):
+        return [], False
+    raw = text.encode("utf-8", "replace")
+    bounded = raw[-16384:].decode("utf-8", "ignore")
+    parts = bounded.splitlines()
+    lines = [_message_text(line, 240) or "" for line in parts[-16:]]
+    return lines, len(raw) > 16384 or len(parts) > 16 or any(len(line) > 240 for line in parts[-16:])
+
+
+def _activity_collect(connection, identity: tuple, interest: dict, previous: dict | None, now: float) -> dict:
+    if identity is None:
+        raise RuntimeError("unavailable")
+    result: dict = dict(v=1, term=interest["term"], request_id=interest["request_id"],
+                  profile_id=identity[2], session_id=identity[3], checked_at=now, detail=None)
+    same = previous and (previous.get("profile_id"), previous.get("session_id")) == identity[2:4]
+    for section, method, key in [("subagents", "subagent.list", "subagent_id"), ("processes", "process.list", "session_id")]:
+        try:
+            reply = _activity_read_live(connection, identity, interest, method, {"session_id": identity[3]})
+            raw = reply.get(section)
+            if not isinstance(raw, list):
+                raise ValueError("malformed_reply")
+            rows = []
+            seen = set()
+            for r in raw:
+                if not isinstance(r, dict) or not isinstance(r.get(key), str) or not r[key] or r[key] in seen:
+                    continue
+                if section == "subagents":
+                    state = _activity_live_state(r.get("status"))
+                    if state is None:
+                        continue
+                    row = dict(id=r[key], parent_id=r.get("parent_id") if isinstance(r.get("parent_id"), str) else None,
+                               goal=_message_text(r.get("goal"), 240) or "", state=state,
+                               model=_message_text(r.get("model"), 240), started_at=r.get("started_at"),
+                               tool_count=r.get("tool_count"), last_tool=_message_text(r.get("last_tool"), 240))
+                else:
+                    if r.get("status") != "running":
+                        continue
+                    lines, _ = _activity_lines(r.get("output_tail", ""))
+                    row = dict(id=r[key], command=_message_text(r.get("command"), 240) or "", state="running",
+                               started_epoch=r.get("started_epoch"), exit_code=r.get("exit_code"),
+                               exited_at=r.get("exited_at"), completion_reason=r.get("completion_reason"), output_lines=lines)
+                rows.append(row)
+                seen.add(r[key])
+                if len(rows) == 101:
+                    break
+            result[section] = dict(status="ok", rows=rows[:100], truncated=len(rows) > 100)
+        except Exception as exc:
+            old = previous.get(section, {}) if same and previous else {}
+            result[section] = dict(status="unsupported" if str(exc) == "unsupported_projection" else "unavailable",
+                                   rows=old.get("rows", []), truncated=old.get("truncated", False))
+    selected = interest.get("selected")
+    if selected:
+        section = "subagents" if selected["kind"] == "subagent" else "processes"
+        row = next((r for r in result[section]["rows"] if r["id"] == selected["id"]), None)
+        detail = dict(kind=selected["kind"], id=selected["id"], status="unavailable", lines=[], truncated=False)
+        if row and result[section]["status"] == "ok":
+            try:
+                if section == "subagents":
+                    tail = _activity_read_live(connection, identity, interest, "subagent.tail",
+                                               dict(session_id=identity[3], subagent_id=selected["id"]))
+                    if tail.get("available"):
+                        detail["lines"], detail["truncated"] = _activity_lines(tail.get("text", ""))
+                        detail["truncated"] |= bool(tail.get("truncated"))
+                        detail["status"] = "ok"
+                else:
+                    detail.update(status="ok", lines=row["output_lines"])
+            except Exception:
+                pass
+        result["detail"] = detail
+    if _activity_identity(_active_cli) != identity:
+        raise RuntimeError("identity_changed")
+    return result
+
+
 def _emit_title(title: str) -> None:
     """Caller holds _title_lock; remember only writes the terminal accepted."""
     global _last_title
