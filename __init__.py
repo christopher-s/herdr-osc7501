@@ -156,7 +156,8 @@ def _activity_read_live(connection, identity: tuple, interest: dict, method: str
     def valid():
         return (_activity_identity(_active_cli) == identity
                 and getattr(connection, "_live", None) is live and live is not None
-                and time.time() < interest["expires_at"] and time.monotonic() < deadline)
+                and time.time() < interest["expires_at"] and time.monotonic() < deadline
+                and (_activity_binding is None or _activity_current(identity, interest)))
 
     if loop is None or not loop.is_running() or not valid():
         raise RuntimeError("unavailable")
@@ -265,6 +266,137 @@ def _activity_collect(connection, identity: tuple, interest: dict, previous: dic
     if _activity_identity(_active_cli) != identity:
         raise RuntimeError("identity_changed")
     return result
+
+
+_activity_lock = threading.RLock()
+_activity_thread = None
+_activity_binding = None
+_activity_generation = ""
+_activity_previous = None
+_activity_last_poll = 0.0
+_activity_closed = False
+_activity_own_path = None
+
+
+def _activity_dir() -> str:
+    return os.path.join(os.environ.get("HERDR_APP_HOME", os.path.expanduser("~/.config/herdr-app")), "data", "hermes-activity")
+
+
+def _activity_interest() -> dict | None:
+    term = os.environ.get("HC_TERMINAL_ID", "")
+    if not re.fullmatch(r"t[0-9a-z]+", term):
+        return None
+    try:
+        with open(os.path.join(_activity_dir(), term + ".interest.json"), encoding="utf-8") as stream:
+            return _activity_parse_interest(stream.read(4097), term, time.time())
+    except (OSError, UnicodeError):
+        return None
+
+
+def _activity_current(identity, interest) -> bool:
+    current = _activity_interest()
+    return (not _activity_closed and _activity_identity(_active_cli) == identity
+            and current is not None and current["request_id"] == interest["request_id"]
+            and current.get("expected_generation") == interest.get("expected_generation")
+            and current.get("selected") == interest.get("selected"))
+
+
+def _activity_publish(snapshot: dict, interest: dict, identity: tuple) -> bool:
+    global _activity_previous, _activity_own_path
+    import tempfile
+    temp = None
+    try:
+        with _activity_lock:
+            if not _activity_current(identity, interest):
+                return False
+            snapshot = dict(snapshot, generation=_activity_generation)
+            previous = _activity_previous or {}
+            def content(value):
+                return {k: v for k, v in value.items() if k not in {"revision", "checked_at"}}
+            changed = content(snapshot) != content(previous)
+            now = time.time()
+            if not changed and now - previous.get("checked_at", 0) < 4:
+                return False
+            snapshot.update(checked_at=now, revision=previous.get("revision", 0) + int(changed))
+            text = json.dumps(snapshot, ensure_ascii=False, allow_nan=False)
+            if len(text.encode("utf-8")) > 262144:
+                return False
+            directory = _activity_dir()
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            fd, temp = tempfile.mkstemp(prefix=".activity-", dir=directory)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(text)
+            if not _activity_current(identity, interest):
+                return False
+            path = os.path.join(directory, interest["term"] + ".json")
+            os.replace(temp, path)
+            temp = None
+            _activity_previous = snapshot
+            _activity_own_path = path
+            return True
+    except (OSError, ValueError, TypeError):
+        return False
+    finally:
+        if temp:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+
+
+def _activity_worker(cli, interest: dict, identity: tuple) -> None:
+    try:
+        if not _activity_current(identity, interest):
+            return
+        previous = _activity_previous
+        if interest.get("expected_generation") != _activity_generation:
+            snapshot = dict(v=1, term=interest["term"], request_id=interest["request_id"],
+                            profile_id=identity[2], session_id=identity[3], detail=None,
+                            subagents=dict(status="updating", rows=[], truncated=False),
+                            processes=dict(status="updating", rows=[], truncated=False))
+        else:
+            snapshot = _activity_collect(cli._session_db.connection, identity, interest, previous, time.time())
+        _activity_publish(snapshot, interest, identity)
+    except Exception:
+        pass  # Activity can never break status reporting or a turn.
+
+
+def _activity_tick(cli, now: float | None = None) -> None:
+    global _activity_thread, _activity_binding, _activity_generation, _activity_previous, _activity_last_poll
+    with _activity_lock:
+        if _activity_closed or (_activity_thread is not None and _activity_thread.is_alive()):
+            return
+        identity = _activity_identity(cli)
+        if identity is None:
+            return
+        if identity != _activity_binding:
+            _activity_binding = identity
+            _activity_generation = os.urandom(16).hex()
+            _activity_previous = None
+            _activity_last_poll = 0
+        interest = _activity_interest()
+        if interest is None:
+            return
+        now = time.time() if now is None else now
+        if now - _activity_last_poll < 2:
+            return
+        _activity_last_poll = now
+        _activity_thread = threading.Thread(target=_activity_worker, args=(cli, interest, identity),
+                                            name="herdr-activity", daemon=True)
+        _activity_thread.start()
+
+
+def _activity_cleanup() -> None:
+    global _activity_closed, _activity_generation, _activity_previous
+    with _activity_lock:
+        _activity_closed = True
+        _activity_generation = ""
+        _activity_previous = None
+        if _activity_own_path:
+            try:
+                os.unlink(_activity_own_path)
+            except OSError:
+                pass
 
 
 def _emit_title(title: str) -> None:
@@ -550,6 +682,10 @@ def _vitals_heartbeat() -> None:
                     _vitals_sample(cli, snapshot=build(cli))
             except Exception:
                 pass
+            try:
+                _activity_tick(cli)
+            except Exception:
+                pass
 
     t = threading.Thread(target=run, name="herdr-vitals-heartbeat", daemon=True)
     t.start()
@@ -709,6 +845,7 @@ def _on_exit() -> None:
     except Exception:
         return
     finally:
+        _activity_cleanup()
         _vitals_cleanup()
 
 
@@ -915,6 +1052,8 @@ def _wrap_cli_exit(mod) -> None:
     if hasattr(mod, "_run_cleanup"):
         def cleanup_factory(orig):
             def _run_cleanup(*args, **kwargs):
+                _activity_cleanup()
+                _vitals_cleanup()
                 _force_clear()
                 return orig(*args, **kwargs)
             return _run_cleanup

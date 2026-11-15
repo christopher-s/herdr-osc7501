@@ -157,6 +157,99 @@ class ActivityProjection(unittest.TestCase):
             self.p._activity_read_live(self.f.connection,self.p._activity_identity(self.f.cli),self.interest(),'process.list',{},timeout=.05)
         self.assertLess(time.monotonic()-start,.5)
         self.assertTrue(cancelled.wait(1))
+
+class ActivityScheduling(ActivityProjection):
+    def setUp(self):
+        super().setUp()
+        import tempfile
+        from pathlib import Path
+        self.tmp=tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR'))
+        self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name)/'data/hermes-activity'
+        self.env=patch.dict(os.environ,{'HC_TERMINAL_ID':'t7','HERDR_APP_HOME':self.tmp.name})
+        self.env.start();self.addCleanup(self.env.stop)
+    def request(self, **kw):
+        self.root.mkdir(parents=True,exist_ok=True)
+        value=self.interest(**kw)
+        (self.root/'t7.interest.json').write_text(json.dumps(value))
+        return value
+    def join(self):
+        worker=getattr(self.p,'_activity_thread',None)
+        if worker:worker.join(3)
+    def tick(self, **kw):
+        self.p._activity_tick(self.f.cli,**kw);self.join()
+    def snapshot(self):
+        return json.loads((self.root/'t7.json').read_text())
+    def handshake(self):
+        self.request();self.tick()
+        snap=self.snapshot()
+        self.request(expected_generation=snap['generation'])
+        return snap
+    def test_no_lease_and_expired_lease_no_rpc(self):
+        self.tick()
+        self.request(expires_at=time.time()-1);self.tick()
+        self.assertFalse((self.root/'t7.json').exists());self.assertEqual(self.f.calls,[])
+    def test_generation_handshake_before_rows(self):
+        self.request();self.tick()
+        snap=self.snapshot();self.assertEqual(self.f.calls,[])
+        self.assertEqual(snap['subagents']['status'],'updating')
+        self.assertTrue(snap['generation'])
+    def test_idle_parent_polled_two_second_spacing(self):
+        self.handshake();self.tick(now=time.time()+2.1)
+        self.assertEqual(len(self.f.calls),2)
+        self.tick(now=time.time()+2.2);self.assertEqual(len(self.f.calls),2)
+        self.assertEqual(self.snapshot()['processes']['status'],'ok')
+    def test_one_worker_and_nonblocking_scheduler(self):
+        self.handshake()
+        entered=threading.Event();release=threading.Event()
+        async def block(method):
+            entered.set()
+            await asyncio.to_thread(release.wait,.5)
+        self.f.before=block
+        start=time.monotonic();self.p._activity_tick(self.f.cli,now=time.time()+2.1)
+        self.assertLess(time.monotonic()-start,.1)
+        self.assertTrue(entered.wait(1))
+        worker=self.p._activity_thread
+        self.p._activity_tick(self.f.cli,now=time.time()+5)
+        self.assertIs(self.p._activity_thread,worker)
+        release.set();self.join()
+    def test_request_changes_discard_inflight_result(self):
+        self.handshake()
+        async def changed(method):self.request(request_id='new')
+        self.f.before=changed
+        self.tick(now=time.time()+2.1)
+        self.assertEqual(self.snapshot()['subagents']['status'],'updating')
+    def test_expiry_between_calls_and_before_replace(self):
+        self.handshake()
+        async def changed(method):self.request(expires_at=time.time()-1)
+        self.f.before=changed
+        self.tick(now=time.time()+2.1)
+        self.assertEqual(self.snapshot()['subagents']['status'],'updating')
+    def test_exit_prevents_writer_resurrection_and_preserves_other_files(self):
+        self.handshake()
+        other=self.root/'t9.json';other.write_text('other')
+        self.p._activity_cleanup();self.tick(now=time.time()+3)
+        self.assertFalse((self.root/'t7.json').exists())
+        self.assertEqual(other.read_text(),'other')
+    def test_unchanged_content_liveness_and_owner_permissions(self):
+        self.handshake();self.tick(now=time.time()+2.1)
+        first=self.snapshot()
+        interest=self.request(expected_generation=first['generation'])
+        identity=self.p._activity_identity(self.f.cli)
+        with patch.object(self.p.time,'time',return_value=first['checked_at']+2):
+            self.assertFalse(self.p._activity_publish(dict(first),interest,identity))
+        with patch.object(self.p.time,'time',return_value=first['checked_at']+4):
+            self.assertTrue(self.p._activity_publish(dict(first),interest,identity))
+        self.assertEqual(self.snapshot()['revision'],first['revision'])
+        self.assertEqual((self.root/'t7.json').stat().st_mode&0o777,0o600)
+    def test_directory_recovery_and_write_fail_open(self):
+        self.handshake()
+        with patch.object(self.p.os,'replace',side_effect=OSError('disk')):
+            self.tick(now=time.time()+2.1)
+        self.assertEqual(self.snapshot()['subagents']['status'],'updating')
+        self.tick(now=time.time()+4.2)
+        self.assertEqual(self.snapshot()['subagents']['status'],'ok')
+
     def test_delayed_loop_sends_nothing_after_deadline(self):
         entered=threading.Event();release=threading.Event()
         self.f.loop.call_soon_threadsafe(lambda:(entered.set(),release.wait(1)))

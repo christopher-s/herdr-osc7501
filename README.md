@@ -93,6 +93,32 @@ no gateway or model request is made. The smoke test creates its own hc terminal,
 checks Unicode, rename and clear titles through `hc get`, then removes that
 terminal. It leaves user tabs and processes untouched.
 
+## Activity panel bridge (1.5.0)
+
+The local-only Activity panel uses `HERDR_APP_HOME/data/hermes-activity`
+(default `~/.config/herdr-app/data/hermes-activity`). Mod-owned `<term>.interest.json`
+leases expire after six seconds. The bridge publishes owner-only `<term>.json`
+snapshots only while requested, from the selected CLI’s already-live gateway
+connection. No gateway startup, reconnect, session resume, or control RPC occurs.
+
+A generation handshake binds terminal, profile, session, and connection epoch.
+`subagent.list` and `process.list` run at most every two seconds on a single
+bounded worker; only one selected child can request `subagent.tail`. Sections
+retain last-known same-generation rows on errors, explicitly labelled unavailable
+or unsupported. Completed rows disappear after successful refresh.
+
+Snapshots have v, term, request_id, profile_id, session_id, generation, revision,
+checked_at, subagents/processes sections (status, rows, truncated), and optional
+detail. Bounds: 100 rows per section; 240-character goals/commands; detail limited
+to 16 lines from 16 KiB; 256 KiB total. Unchanged snapshots renew liveness every
+four seconds without changing revision. Expired leases cause no further reads.
+Cleanup invalidates writers before removing only this terminal’s snapshot.
+
+Both components run as the desktop user. Local snapshots contain private output
+excerpts. No credentials, full environments, or raw RPC errors are stored. Existing
+Hermes CLIs retain their loaded plugin; Chris must relaunch them to load 1.5.0.
+The withdrawn 1.4.0 left-sidebar implementation stays withdrawn.
+
 ## License
 
 MIT
