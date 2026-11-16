@@ -72,7 +72,7 @@ class ActivityProjection(unittest.TestCase):
             self.assertIsNone(parse(text, 't7', 100))
         self.assertIsNotNone(parse(json.dumps(self.interest(expires_at=106)), 't7', 100))
     def test_identity_uses_real_sdk_state_profile_and_epoch(self):
-        self.assertEqual(self.p._activity_identity(self.f.cli)[2:], ('profile-one','session-one',1))
+        self.assertEqual(self.p._activity_identity(self.f.cli)[2:5], ('profile-one','session-one',1))
         self.f.cli._session_db = None
         self.assertIsNone(self.p._activity_identity(self.f.cli))
     def test_collect_uses_read_methods_only(self):
@@ -95,7 +95,7 @@ class ActivityProjection(unittest.TestCase):
         self.assertTrue(result['subagents']['truncated'])
         self.assertEqual(len(result['subagents']['rows'][0]['goal']),240)
         self.assertEqual([r['id'] for r in result['processes']['rows']],['p1'])
-        self.assertEqual(result['processes']['rows'][0]['output_lines'],['one','two'])
+        self.assertEqual(result['processes']['rows'][0]['output_lines'],[])
         self.assertNotIn('output_tail',result['processes']['rows'][0])
     def test_detail_is_bounded_and_missing_selection_does_not_read(self):
         self.f.responses['subagent.list'] = {'subagents':[dict(subagent_id='child',status='running')]}
@@ -185,6 +185,51 @@ class ActivityScheduling(ActivityProjection):
         snap=self.snapshot()
         self.request(expected_generation=snap['generation'])
         return snap
+    def test_rapid_session_aba_invalidates_inflight_identity(self):
+        class CLI(types.SimpleNamespace):
+            pass
+        self.p._wrap_cli_titles(types.SimpleNamespace(HermesCLI=CLI))
+        cli=CLI();cli._session_db=self.f.cli._session_db;cli.session_id='session-one'
+        self.f.cli=cli
+        self.handshake()
+        old_identity=self.p._activity_identity(cli)
+        old_generation=self.snapshot()['generation']
+        cli.session_id='session-two';cli.session_id='session-one'
+        self.assertNotEqual(self.p._activity_identity(cli),old_identity)
+        self.tick(now=time.time()+2.1)
+        self.assertNotEqual(self.snapshot()['generation'],old_generation)
+        self.assertEqual(self.snapshot()['subagents']['status'],'updating')
+    def test_full_unicode_process_roster_publishes_with_explicit_budget(self):
+        self.f.responses['process.list']={'processes':[dict(session_id=str(i),status='running',command='🐾'*240,output_tail=('🐾'*240+'\n')*16) for i in range(100)]}
+        self.handshake();self.tick(now=time.time()+2.1)
+        snap=self.snapshot()
+        self.assertEqual(snap['processes']['status'],'ok')
+        self.assertEqual(len(snap['processes']['rows']),100)
+        self.assertTrue(all(not row['output_lines'] for row in snap['processes']['rows']))
+        self.assertLessEqual(len((self.root/'t7.json').read_bytes()),262144)
+    def test_combined_large_rosters_truncate_with_stable_revision(self):
+        self.f.responses['subagent.list']={'subagents':[dict(subagent_id=str(i),status='running',goal='🐾'*240,model='🐾'*240,last_tool='🐾'*240) for i in range(100)]}
+        self.handshake();self.tick(now=time.time()+2.1)
+        first=self.snapshot()
+        self.assertEqual(first['subagents']['status'],'ok')
+        self.assertTrue(first['subagents']['truncated'])
+        self.assertLessEqual(len((self.root/'t7.json').read_bytes()),262144)
+        self.tick(now=time.time()+4.2)
+        self.assertEqual(self.snapshot()['revision'],first['revision'])
+    def test_selected_process_output_only_in_detail(self):
+        self.f.responses['process.list']={'processes':[dict(session_id='proc',status='running',output_tail='selected output')]}
+        snap=self.handshake()
+        self.request(expected_generation=snap['generation'],selected={'kind':'process','id':'proc'})
+        self.tick(now=time.time()+2.1)
+        self.assertEqual(self.snapshot()['detail']['lines'],['selected output'])
+        self.assertEqual(self.snapshot()['processes']['rows'][0]['output_lines'],[])
+    def test_cleanup_preserves_replacement_producer_generation(self):
+        self.handshake()
+        replacement=dict(self.snapshot(),generation='replacement')
+        (self.root/'t7.json').write_text(json.dumps(replacement))
+        self.p._activity_cleanup()
+        self.assertTrue((self.root/'t7.json').exists())
+        self.assertEqual(self.snapshot()['generation'],'replacement')
     def test_no_lease_and_expired_lease_no_rpc(self):
         self.tick()
         self.request(expires_at=time.time()-1);self.tick()

@@ -112,7 +112,11 @@ checked_at, subagents/processes sections (status, rows, truncated), and optional
 detail. Bounds: 100 rows per section; 240-character goals/commands; detail limited
 to 16 lines from 16 KiB; 256 KiB total. Unchanged snapshots renew liveness every
 four seconds without changing revision. Expired leases cause no further reads.
-Cleanup invalidates writers before removing only this terminal’s snapshot.
+Session/store assignments synchronously advance a binding incarnation, including
+rapid away-and-back transitions. Cleanup verifies the published generation under
+a per-terminal advisory lock shared with atomic publication, preserving replacement
+producers. Process output is copied only for the expanded row. Total wire-budget
+trimming sets section truncation flags; character bounds count Unicode code points.
 
 Both components run as the desktop user. Local snapshots contain private output
 excerpts. No credentials, full environments, or raw RPC errors are stored. Existing

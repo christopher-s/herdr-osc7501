@@ -118,7 +118,7 @@ def _activity_identity(cli) -> tuple | None:
         profile = state.info.get("profile_id") if state else None
         if not isinstance(sid, str) or not sid or not isinstance(profile, str) or not profile:
             return None
-        return (id(cli), id(conn), profile, sid, conn.epoch)
+        return (id(cli), id(conn), profile, sid, conn.epoch, _activity_incarnation)
     except (AttributeError, TypeError):
         return None
 
@@ -208,6 +208,7 @@ def _activity_collect(connection, identity: tuple, interest: dict, previous: dic
         raise RuntimeError("unavailable")
     result: dict = dict(v=1, term=interest["term"], request_id=interest["request_id"],
                   profile_id=identity[2], session_id=identity[3], checked_at=now, detail=None)
+    selected_output = ([], False)
     same = previous and (previous.get("profile_id"), previous.get("session_id")) == identity[2:4]
     for section, method, key in [("subagents", "subagent.list", "subagent_id"), ("processes", "process.list", "session_id")]:
         try:
@@ -231,7 +232,10 @@ def _activity_collect(connection, identity: tuple, interest: dict, previous: dic
                 else:
                     if r.get("status") != "running":
                         continue
-                    lines, _ = _activity_lines(r.get("output_tail", ""))
+                    selection = interest.get("selected")
+                    if selection and selection == {"kind": "process", "id": r[key]}:
+                        selected_output = _activity_lines(r.get("output_tail", ""))
+                    lines = []
                     row = dict(id=r[key], command=_message_text(r.get("command"), 240) or "", state="running",
                                started_epoch=r.get("started_epoch"), exit_code=r.get("exit_code"),
                                exited_at=r.get("exited_at"), completion_reason=r.get("completion_reason"), output_lines=lines)
@@ -259,7 +263,7 @@ def _activity_collect(connection, identity: tuple, interest: dict, previous: dic
                         detail["truncated"] |= bool(tail.get("truncated"))
                         detail["status"] = "ok"
                 else:
-                    detail.update(status="ok", lines=row["output_lines"])
+                    detail.update(status="ok", lines=selected_output[0], truncated=selected_output[1])
             except Exception:
                 pass
         result["detail"] = detail
@@ -268,6 +272,7 @@ def _activity_collect(connection, identity: tuple, interest: dict, previous: dic
     return result
 
 
+_activity_incarnation = 0
 _activity_lock = threading.RLock()
 _activity_thread = None
 _activity_binding = None
@@ -310,17 +315,26 @@ def _activity_publish(snapshot: dict, interest: dict, identity: tuple) -> bool:
             if not _activity_current(identity, interest):
                 return False
             snapshot = dict(snapshot, generation=_activity_generation)
+            snapshot = {**snapshot, **{key: dict(snapshot[key]) for key in ("subagents", "processes")}}
             previous = _activity_previous or {}
             def content(value):
                 return {k: v for k, v in value.items() if k not in {"revision", "checked_at"}}
-            changed = content(snapshot) != content(previous)
             now = time.time()
+            snapshot.update(checked_at=now, revision=previous.get("revision", 0) + 1)
+            text = json.dumps(snapshot, ensure_ascii=False, allow_nan=False)
+            # Enforce a whole-wire budget even with non-ASCII metadata.
+            while len(text.encode("utf-8")) > 262144:
+                section = max((snapshot[k] for k in ("subagents", "processes")), key=lambda s: len(s["rows"]))
+                if not section["rows"]:
+                    return False
+                section["rows"] = section["rows"][:-1]
+                section["truncated"] = True
+                text = json.dumps(snapshot, ensure_ascii=False, allow_nan=False)
+            changed = content(snapshot) != content(previous)
             if not changed and now - previous.get("checked_at", 0) < 4:
                 return False
-            snapshot.update(checked_at=now, revision=previous.get("revision", 0) + int(changed))
+            snapshot["revision"] = previous.get("revision", 0) + int(changed)
             text = json.dumps(snapshot, ensure_ascii=False, allow_nan=False)
-            if len(text.encode("utf-8")) > 262144:
-                return False
             directory = _activity_dir()
             os.makedirs(directory, mode=0o700, exist_ok=True)
             fd, temp = tempfile.mkstemp(prefix=".activity-", dir=directory)
@@ -329,7 +343,10 @@ def _activity_publish(snapshot: dict, interest: dict, identity: tuple) -> bool:
             if not _activity_current(identity, interest):
                 return False
             path = os.path.join(directory, interest["term"] + ".json")
-            os.replace(temp, path)
+            with _activity_file_lock(directory, interest["term"]):
+                if not _activity_current(identity, interest):
+                    return False
+                os.replace(temp, path)
             temp = None
             _activity_previous = snapshot
             _activity_own_path = path
@@ -386,16 +403,36 @@ def _activity_tick(cli, now: float | None = None) -> None:
         _activity_thread.start()
 
 
+def _activity_file_lock(directory, term):
+    from contextlib import contextmanager
+    import fcntl
+    @contextmanager
+    def locked():
+        fd = os.open(os.path.join(directory, "." + term + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+    return locked()
+
+
 def _activity_cleanup() -> None:
     global _activity_closed, _activity_generation, _activity_previous
     with _activity_lock:
         _activity_closed = True
+        owned_generation = _activity_generation
         _activity_generation = ""
         _activity_previous = None
         if _activity_own_path:
             try:
-                os.unlink(_activity_own_path)
-            except OSError:
+                directory, filename = os.path.split(_activity_own_path)
+                with _activity_file_lock(directory, filename[:-5]):
+                    with open(_activity_own_path, encoding="utf-8") as stream:
+                        current = json.load(stream)
+                    if current.get("generation") == owned_generation:
+                        os.unlink(_activity_own_path)
+            except (OSError, ValueError, AttributeError):
                 pass
 
 
@@ -466,7 +503,13 @@ def _wrap_cli_titles(mod) -> None:
     def factory(orig):
         def assigned(self, name, value):
             global _active_cli, _active_state
-            result = orig(self, name, value)
+            global _activity_incarnation
+            if name in {"session_id", "_session_db"}:
+                with _activity_lock:
+                    _activity_incarnation += 1
+                    result = orig(self, name, value)
+            else:
+                result = orig(self, name, value)
             if name in {"session_id", "_session_db"}:
                 try:
                     with _title_lock:
