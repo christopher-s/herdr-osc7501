@@ -3,7 +3,7 @@
 ## Installed implementation
 
 Producer: `/home/chris/Projects/herdr-osc7501`, branch `vitals-sidecar`, implementation commit `517fdc8919daac472439b8069b24ec265d8a5958`, bridge version 1.5.0.
-Consumer: `/home/chris/Projects/herdr-mods/.worktrees/recent-hermes-sessions`, branch `feat/recent-hermes-sessions`, integration commit `f9d287b`.
+Consumer: `/home/chris/Projects/herdr-mods/.worktrees/recent-hermes-sessions`, branch `feat/recent-hermes-sessions`, integration commit `f9d287b`; subsequent UI refinements through `e1ca616`.
 
 Installed producer source and manifest were read back and matched. Native installer metadata records the exact producer commit, pinned to the local `file:///home/chris/Projects/herdr-osc7501` source. Activity, tabs-live and layout bytes matched their repository copies after deployment. `herdr-app status` reported `errors: []`. No public push was made. No existing Hermes CLI was restarted.
 
@@ -53,12 +53,36 @@ explicitly retains a 42-pixel Activity header with terminal address (design line
 conversation-title text. Removing the header would contradict the approved design.
 This is a review-context discrepancy; no UI change is required.
 
-## Remaining acceptance gaps
+## Final live acceptance
 
-Task 4 remains incomplete for the following live cases. Follow-up independent review is complete:
+The remaining three live cases passed in an isolated scratch Hermes home. The
+scratch configuration enabled depth 2 and orchestrator roles only there. User
+configuration and existing terminal sessions were unchanged.
 
-- Nested delegated child: hierarchy/cycle/depth fixtures pass; no real nested-child acceptance was executed. Hermes nested delegation is opt-in; do not change the user's global depth configuration to manufacture a result.
-- Public lifecycle API child surviving an idle parent: canonical RPC integration is implemented, but no real public-lifecycle launch was exercised. A scratch-only plugin/tool running inside a valid parent turn is required; a fake child or mock response does not satisfy this case.
-- Deliberately delayed old response during a real CLI session switch: covered by deterministic producer/consumer tests, not by a live session-switch test.
+- Terminal `t47`: a real plugin tool called `ctx.subagent_lifecycle.launch` from
+  a model tool invocation in an active parent turn. Orchestrator `sa-0-3bbe4c68`
+  launched leaf `sa-0-c92564ca`. Canonical Activity snapshots showed both with
+  the correct parent link while the main CLI status was `done`, message
+  `PARENT_IDLE`. Releasing the fixture let both finish; both rows disappeared.
+- Terminal `t4c`: a scratch-only adapter held a real `subagent.list` RPC result
+  after receipt. `/new` was explicitly approved once in this owned terminal.
+  On release the old identity was invalid; publication instrumentation recorded
+  no old-session publication after the hold. A new session/generation handshake
+  and successful empty refresh followed. No fabricated RPC payload was used.
 
-These gaps must stay explicit until exercised. The withdrawn left-sidebar experiment remains withdrawn. The Activity panel has no conversation-title heading and is read-only.
+Archived evidence: `docs/evidence/activity-final/evidence.json`,
+`delay-evidence.json`, `lifecycle-events.jsonl`, and `publication.jsonl`.
+
+Initial scratch attempts were blocked by first-run consent and unavailable Bifrost
+model routes (HTTP 400, no key supports model). The successful test used the already
+running local `swift-1.5-abliterated-iq3_s` model. A test `.env` link initially made
+the scratch gateway discover messaging credentials; it was removed and inherited
+messaging environment variables were stripped before the successful run. No chat
+messages were sent by the test. The owned scratch gateway was stopped, all created
+scratch terminals removed, and the scratch home including configuration/credential
+copies deleted after evidence archival.
+
+Final fresh suites: 88 producer unittest cases, 80 consumer Node cases, 68 consumer
+Python cases pass. Plugin Doctor and Activity/tabs-live native checks pass. The
+consumer includes quiet status rendering, no counts or Updating text, and the
+confirmed-empty `None running` state requested after the original review. The withdrawn left-sidebar experiment remains withdrawn. The Activity panel has no conversation-title heading and is read-only.

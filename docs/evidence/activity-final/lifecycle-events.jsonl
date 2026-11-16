@@ -1,0 +1,6 @@
+{"kind": "launch", "ts": 1794845306.2887833, "id": "sa-0-3bbe4c68", "parent_id": "local-920a5571f7080d656510ed97bff51967a0f26ee84aea0ba269efdc38dd2233af", "depth": 1, "role": "orchestrator"}
+{"kind": "launch", "ts": 1794845311.957058, "id": "sa-0-c92564ca", "parent_id": "20261116_100826_5e20b9", "depth": 2, "role": "leaf"}
+{"kind": "holding", "ts": 1794845312.9761443, "level": "orchestrator", "session_id": "20261116_100826_5e20b9"}
+{"kind": "released", "ts": 1794845312.9763634, "level": "orchestrator"}
+{"kind": "holding", "ts": 1794845317.9616995, "level": "leaf", "session_id": "20261116_100831_ecbf28"}
+{"kind": "released", "ts": 1794845317.961764, "level": "leaf"}
