@@ -11,7 +11,7 @@ Backup outside discovery: `/home/chris/.hermes/cache/scratch/activity-final-back
 
 ## Tests
 
-After review fixes: 88 producer unittest cases, 77 consumer Node cases, 68 consumer Python cases passed. Producer Plugin Doctor and Herdr checks for Activity and tabs-live passed. Review regressions cover rapid session ABA, snapshot wire bounds and stable revisions, non-BMP strings, and cleanup preserving replacement generation. A fresh verification of those fixes is pending an independent reviewer.
+After review fixes: 88 producer unittest cases, 77 consumer Node cases, 68 consumer Python cases passed. Producer Plugin Doctor and Herdr checks for Activity and tabs-live passed. Review regressions cover rapid session ABA, snapshot wire bounds and stable revisions, non-BMP strings, and cleanup preserving replacement generation. Follow-up independent review `deleg_3a1d06a9` verified all four fixes and reran all three suites successfully.
 
 ## Real execution
 
@@ -40,9 +40,22 @@ The initial independent review found four important issues and no critical issue
 3. Python and JavaScript disagreed about non-BMP character counts. Consumer validation now counts code points and separately enforces the UTF-8 byte budget.
 4. Old cleanup could delete replacement producer output. Publication and generation-checked deletion share a per-terminal advisory file lock.
 
+## Follow-up review disposition
+
+The reviewer independently verified all four fixes, including store ABA and identity
+change during an RPC. Its combined-roster probe passed consumer validation and
+preserved revision during a forced liveness renewal after wire-budget trimming.
+
+The remaining reported header issue is declined against the approved specification.
+Chris requested removal of the current-conversation title row. The approved design
+explicitly retains a 42-pixel Activity header with terminal address (design lines
+9, 25–38). Consumer main.js lines 143–148 implement that header and contain no
+conversation-title text. Removing the header would contradict the approved design.
+This is a review-context discrepancy; no UI change is required.
+
 ## Remaining acceptance gaps
 
-Task 4 remains incomplete pending follow-up independent review and the following live cases:
+Task 4 remains incomplete for the following live cases. Follow-up independent review is complete:
 
 - Nested delegated child: hierarchy/cycle/depth fixtures pass; no real nested-child acceptance was executed. Hermes nested delegation is opt-in; do not change the user's global depth configuration to manufacture a result.
 - Public lifecycle API child surviving an idle parent: canonical RPC integration is implemented, but no real public-lifecycle launch was exercised. A scratch-only plugin/tool running inside a valid parent turn is required; a fake child or mock response does not satisfy this case.
