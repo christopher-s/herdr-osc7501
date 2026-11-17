@@ -397,10 +397,14 @@ def _activity_tick(cli, now: float | None = None) -> None:
         now = time.time() if now is None else now
         # A first lease for a new interest (no generation learned yet, or a new
         # one) starts the handshake: respond immediately instead of waiting out
-        # the steady 2s poll throttle, so the panel's first content is fast.
+        # the steady poll throttle, so the panel's first content is fast.
         first_for_interest = (interest.get("expected_generation") is None
                               or interest.get("expected_generation") != _activity_generation)
-        if now - _activity_last_poll < 2 and not first_for_interest:
+        # While a valid lease is held the panel is watching the folder: tick
+        # faster (1s) so a new row reaches the snapshot in half the time. The
+        # worker still bails instantly when the lease dies.
+        throttle = 1 if interest.get("expected_generation") == _activity_generation else 2
+        if now - _activity_last_poll < throttle and not first_for_interest:
             return
         _activity_last_poll = now
         _activity_thread = threading.Thread(target=_activity_worker, args=(cli, interest, identity),
