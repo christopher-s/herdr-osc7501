@@ -123,6 +123,28 @@ excerpts. No credentials, full environments, or raw RPC errors are stored. Exist
 Hermes CLIs retain their loaded plugin; Chris must relaunch them to load 1.5.0.
 The withdrawn 1.4.0 left-sidebar implementation stays withdrawn.
 
+## Busy flip (1.6.0)
+
+While the model waits at the prompt, background work can still be live: a
+`delegate_task(background=true)` child, a `terminal(background=true)` process,
+a `/bg` task. The turn is over, so the plugin emits `done` and Herdr ages it
+to idle — the agents list then claims the session is idle while a subagent
+grinds away.
+
+The heartbeat thread already samples the CLI's status-bar snapshot every
+500 ms; that snapshot carries `active_background_tasks`,
+`active_background_processes` and `active_background_subagents`, fed by the
+CLI's own caches (no new RPCs). When any counter is positive and the last
+emitted state is `idle` or `done`, the plugin emits `working`; when the
+counters drain to zero, it emits `idle`. No `msg` is attached — the agents
+list needs only the state.
+
+Precedence: the flip never overwrites `blocked`, `error`, a mid-turn
+`working`, or the quit `clear`; a natural emit takes ownership back
+immediately. A background delegation's result re-entering the conversation
+looks like any other turn, so the natural `working` → `done` sequence still
+closes the loop.
+
 ## License
 
 MIT

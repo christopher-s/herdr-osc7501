@@ -73,6 +73,99 @@ _vitals_dir_override: str | None = None
 _vitals_last_write = 0.0
 _vitals_last_payload: dict | None = None
 _vitals_own_path: str | None = None
+
+# --- Busy flip: OSC 7501 follows live background work ----------------------
+# While the CLI waits at its prompt, background subagents, processes and /bg
+# tasks can still be running. The Herdr agents list reads only OSC 7501, so
+# the resting state would claim idle. This layer re-uses the heartbeat's
+# already-built status-bar snapshot (its active_background_* counters, fed by
+# the CLI's own caches) and flips the emitted state between idle/done and
+# working with no msg, never touching a turn's own states.
+_BUSY_FIELDS = ("active_background_tasks", "active_background_processes",
+                "active_background_subagents")
+_busy_synthetic = False
+_busy_closing = False
+
+
+def _busy_flip_from_snapshot(snapshot) -> None:
+    """Flip idle/done -> working while background work runs, back on drain.
+
+    Ownership is tracked with a single flag: set only when our own emit moved
+    the state, cleared by every natural emit. A turn's working, blocked, error
+    and clear are never overwritten; a natural working is never reverted. Once
+    the quit path cleared the record, nothing here may emit again.
+    """
+    global _busy_synthetic
+    if _busy_closing or not isinstance(snapshot, dict):
+        return
+    busy = False
+    for key in _BUSY_FIELDS:
+        try:
+            value = snapshot.get(key)
+        except Exception:
+            value = None
+        if isinstance(value, (int, float)) and value > 0:
+            busy = True
+    if busy:
+        if _busy_synthetic and _last is not None and _last[0] == "working":
+            return  # already ours: idempotent
+        if _last is None or _last[0] in ("idle", "done"):
+            _emit("working")
+            if _last is not None and _last[0] == "working":
+                # _emit cleared the flag on success: re-assert ownership only
+                # when the state really moved (a failed write leaves it clear).
+                _busy_synthetic = True
+    else:
+        if _busy_synthetic and _last is not None and _last[0] == "working":
+            _emit("idle")
+            _busy_synthetic = False
+
+
+def _busy_tick_cli(cli) -> None:
+    """Build the CLI's own status-bar snapshot and run the flip from it.
+
+    The registered per-class originals serve the wrapped classes; an
+    unregistered CLI (its module imported after the wrap, or a plain
+    stand-in) falls back to its own method. Fail-open throughout: any miss
+    or raise leaves the emitted state untouched.
+    """
+    build = None
+    try:
+        build = next(
+            (orig for cls, orig in _vitals_orig_snapshot.items()
+             if isinstance(cli, cls)), None)
+    except Exception:
+        build = None
+    if build is None:
+        build = getattr(cli, "_get_status_bar_snapshot", None)
+        if not callable(build):
+            return
+        try:
+            snapshot = build()
+        except Exception:
+            return
+    else:
+        try:
+            snapshot = build(cli)
+        except Exception:
+            return
+    _busy_flip_from_snapshot(snapshot)
+
+
+def _busy_tick(tasks: int, processes: int, subagents: int) -> None:
+    """Test and direct-integration entry: the flip from raw counters."""
+    _busy_flip_from_snapshot({
+        "active_background_tasks": tasks,
+        "active_background_processes": processes,
+        "active_background_subagents": subagents,
+    })
+
+
+def _reset_busy_flip_for_tests() -> None:
+    global _busy_synthetic, _busy_closing, _last
+    _busy_synthetic = False
+    _busy_closing = False
+    _last = None
 _vitals_orig_snapshot: dict = {}
 _vitals_in_sample = False
 _suppress_hints = False
@@ -731,7 +824,11 @@ def _vitals_heartbeat() -> None:
                     (_vitals_orig_snapshot.get(k) for k in type(cli).__mro__
                      if k in _vitals_orig_snapshot), None)
                 if build is not None:
-                    _vitals_sample(cli, snapshot=build(cli))
+                    snapshot = build(cli)
+                    _vitals_sample(cli, snapshot=snapshot)
+                    # Busy flip: same snapshot, no extra build. Runs in every
+                    # interactive terminal (OSC 7501 works outside Herdr too).
+                    _busy_flip_from_snapshot(snapshot)
             except Exception:
                 pass
             try:
@@ -862,21 +959,29 @@ def _write(payload: bytes) -> bool:
 
 
 def _emit(state: str, *, kind: str | None = None, msg: str | None = None) -> None:
-    global _last
+    global _last, _busy_synthetic
     key = (state, kind or "", msg or "")
     if key == _last:
         return
     if _write(sequence(state, kind=kind, msg=msg).encode("ascii")):
         _last = key
+        # A natural emit owns the state from here: our synthetic working is
+        # released so the turn's lifecycle (blocked, error, done) proceeds
+        # without the busy layer fighting it.
+        _busy_synthetic = False
 
 
 def _force_clear() -> None:
-    """Always drop the record. Quit uses os._exit, so this must run on that path."""
-    global _last, _active_state, _active_cli
+    """Always drop the status record. Quit uses os._exit, so this must run on that path."""
+    global _last, _active_state, _active_cli, _busy_synthetic, _busy_closing
     with _title_lock:
         _active_state = None
         _active_cli = None
         _last = None
+        _busy_synthetic = False
+        # Quit must be final: a heartbeat tick racing the clear may not
+        # resurrect a working record on a terminal that is going away.
+        _busy_closing = True
         try:
             _emit_title("")
         except Exception:
