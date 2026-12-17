@@ -1,5 +1,5 @@
 name: herdr-osc7501
-version: "1.6.0"
+version: "1.7.0"
 description: Report Hermes status, messages and conversation titles to Herdr
 provides_hooks:
   - on_session_start

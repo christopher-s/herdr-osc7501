@@ -149,6 +149,17 @@ closes the loop.
 
 MIT
 
+## Record title mirror (1.7.0)
+
+Every OSC 7501 report also carries the current conversation title in the
+spec's `title` key (base64 UTF-8, trimmed to the spec's 192 decoded-byte
+cap), mirroring the OSC 2 title so record-aware terminals read the label
+from the status record alone. A report replaces its record, so `title`
+repeats on every report like `app`, and the emit dedupe key includes the
+title. A rename between turns re-emits the current state with the new
+title. The OSC 2 channel is unchanged; term's default `Hermes` fallback
+applies when no title exists yet.
+
 ## Vitals sidecar (1.3.0)
 
 When Hermes runs inside an hc terminal (`$HC_TERMINAL_ID` set, address like

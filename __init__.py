@@ -41,7 +41,7 @@ _MSG = {
 _LONG_COMMAND = 70
 _MSG_LIMIT = 120
 _WRAP = "_herdr_osc7501"
-_last: tuple[str, str, str] | None = None
+_last: tuple[str, str, str, str] | None = None
 _title_lock = threading.RLock()
 _active_state = None
 _active_cli = None
@@ -548,6 +548,16 @@ def _emit_title(title: str) -> None:
         seq = "\x1bPtmux;" + seq.replace("\x1b", "\x1b\x1b") + "\x1b\\"
     if _write(seq.encode("utf-8")):
         _last_title = title
+        # The OSC 7501 record mirrors the title: a rename between turns
+        # refreshes the record so both channels agree. _emit dedupes on
+        # (state, kind, msg, title), so the current state re-emits with
+        # the new title. Fail-open: title reporting must not break status.
+        try:
+            if _last is not None and not _busy_closing:
+                state = _last[0]
+                _emit(state, kind=_last[1] or None, msg=_last[2] or None)
+        except Exception:
+            pass
 
 
 def _publish_state(state) -> None:
@@ -913,11 +923,29 @@ def _foreground_cli() -> bool:
         return False
 
 
+_TITLE_LIMIT = 192  # OSC 7501 decoded cap; the OSC 2 cap stays 256.
+
+
+def _title_for_record(title: str | None) -> str | None:
+    """Trim the OSC 2 title to the record key's decoded-byte cap."""
+    if not isinstance(title, str) or not title:
+        return None
+    encoded = title.encode("utf-8")
+    if len(encoded) <= _TITLE_LIMIT:
+        return title
+    # decode(ignore) drops a partial trailing UTF-8 sequence and keeps
+    # every complete character, so the cut never splits a character.
+    return encoded[:_TITLE_LIMIT].decode("utf-8", "ignore")
+
+
 def sequence(state: str, *, kind: str | None = None, msg: str | None = None) -> str:
     """One OSC 7501 report. Values stay inside the spec's unescaped alphabet."""
     parts = [f"state={state}", f"app={_APP}"]
     if state == "blocked" and kind in ("permission", "question", "auth"):
         parts.append(f"kind={kind}")
+    record_title = _title_for_record(_last_title)
+    if record_title:
+        parts.append(f"title={base64.b64encode(record_title.encode('utf-8')).decode('ascii')}")
     if msg:
         encoded = base64.b64encode(msg.encode("utf-8")).decode("ascii")
         if encoded and len(encoded) <= 2732:
@@ -960,7 +988,7 @@ def _write(payload: bytes) -> bool:
 
 def _emit(state: str, *, kind: str | None = None, msg: str | None = None) -> None:
     global _last, _busy_synthetic
-    key = (state, kind or "", msg or "")
+    key = (state, kind or "", msg or "", _last_title or "")
     if key == _last:
         if state == "working":
             # A natural working that dedupes against our synthetic record

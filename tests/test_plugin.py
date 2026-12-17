@@ -391,5 +391,76 @@ class Messages(unittest.TestCase):
         done = [r for r in self.reports() if b"state=done" in r]
         self.assertEqual(done[-1], b"\x1b]7501;state=done:app=hermes\x1b\\")
 
+class RecordTitle(unittest.TestCase):
+    """The OSC 7501 root record mirrors the conversation title (spec key)."""
+
+    def setUp(self):
+        self.plugin = load_plugin()
+        self.output = []
+        self.writer = patch.object(self.plugin, "_write", side_effect=self.capture)
+        self.writer.start()
+        self.addCleanup(self.writer.stop)
+
+    def capture(self, data):
+        self.output.append(data)
+        return True
+
+    def reports(self):
+        return [r for r in self.output if r.startswith(b"\x1b]7501;")]
+
+    @staticmethod
+    def pair_of(report, key):
+        import base64
+        text = report.decode("ascii")
+        for part in text.split(":"):
+            if part.startswith(key + "="):
+                return base64.b64decode(part[len(key) + 1:]).decode("utf-8")
+        return None
+
+    def test_record_carries_current_title(self):
+        self.plugin._last_title = "Deploy review"
+        self.plugin._emit("working")
+        self.assertEqual(self.pair_of(self.reports()[-1], "title"), "Deploy review")
+
+    def test_no_title_key_before_a_title_exists(self):
+        self.plugin._emit("idle")
+        self.assertNotIn(b"title=", self.reports()[-1])
+
+    def test_title_capped_to_192_decoded_bytes(self):
+        self.plugin._last_title = "日" * 300  # three bytes per character
+        self.plugin._emit("idle")
+        title = self.pair_of(self.reports()[-1], "title")
+        self.assertLessEqual(len(title.encode("utf-8")), 192)
+        self.assertEqual(len(title), 64)  # 192 bytes = 64 characters, no split
+
+    def test_title_trim_never_splits_a_utf8_sequence(self):
+        # 191 bytes would split the 64th character: the trim must land on
+        # a character boundary even under odd byte counts.
+        self.plugin._last_title = "日" * 300 + "a" * 100
+        self.plugin._emit("idle")
+        title = self.pair_of(self.reports()[-1], "title")
+        self.assertLessEqual(len(title.encode("utf-8")), 192)
+        # Ends inside the 日 run: 63 whole characters, boundary preserved.
+        self.assertTrue(all(ord(c) >= 0x4E00 for c in title))
+
+    def test_rename_reemits_the_record_with_the_new_title(self):
+        self.plugin._last_title = "Old name"
+        self.plugin._emit("idle")
+        self.plugin._emit_title("New name")  # OSC 2 write plus record refresh
+        self.assertIn(b"\x1b]2;New name\x1b\\", self.output)
+        titles = [self.pair_of(r, "title") for r in self.reports()]
+        self.assertEqual(titles, ["Old name", "New name"])
+
+    def test_dedupe_key_includes_the_title(self):
+        self.plugin._last_title = "One"
+        self.plugin._emit("idle")
+        n = len(self.reports())
+        self.plugin._emit("idle")  # same title: deduped
+        self.assertEqual(len(self.reports()), n)
+        self.plugin._last_title = "Two"
+        self.plugin._emit("idle")  # new title: re-emitted
+        self.assertEqual(self.pair_of(self.reports()[-1], "title"), "Two")
+
+
 if __name__ == "__main__":
     unittest.main()

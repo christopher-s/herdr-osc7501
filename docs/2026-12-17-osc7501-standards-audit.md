@@ -154,6 +154,10 @@ same design approval before any build.
 
 ### F3. Enhancement, low priority: mirror the conversation title into the root record
 
+Built on branch `feat/record-title` (2026-12-17) as version 1.7.0: every
+report carries `title` (base64 UTF-8, 192 decoded-byte cap), the dedupe
+key includes it, and a rename between turns re-emits the record.
+
 The fork publishes the conversation title through OSC 2. The
 specification also defines `title` on records and says the root record
 label is normally the window title. Adding `title=` to every report
