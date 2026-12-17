@@ -85,6 +85,20 @@ class BusyFlip(unittest.TestCase):
         self.plugin._busy_tick(0, 0, 0)
         self.assertEqual(len(self.output), n)
 
+    def test_deduped_natural_working_hands_ownership_to_the_turn(self):
+        # A new turn starts while our synthetic working record is live: the
+        # emit dedupes (same state, no msg), so the turn must take ownership
+        # or the next background drain reports idle mid-turn.
+        self.plugin._emit("done")
+        self.plugin._busy_tick(1, 0, 0)  # synthetic working
+        self.plugin._emit("working")     # turn starts; deduped
+        self.plugin._busy_tick(0, 0, 0)  # background drains mid-turn
+        self.assertEqual(self.states()[-1], WORKING_SEQ)
+        self.assertFalse(self.plugin._busy_synthetic)
+        # The turn then closes normally on its own state.
+        self.plugin._finish_from_result({"final_response": "reply"})
+        self.assertTrue(self.states()[-1].startswith("\x1b]7501;state=done"))
+
     # --- the three counters -------------------------------------------------
 
     def test_each_counter_flips_on_its_own(self):

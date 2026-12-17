@@ -962,6 +962,11 @@ def _emit(state: str, *, kind: str | None = None, msg: str | None = None) -> Non
     global _last, _busy_synthetic
     key = (state, kind or "", msg or "")
     if key == _last:
+        if state == "working":
+            # A natural working that dedupes against our synthetic record
+            # still means the turn owns the record now; a later background
+            # drain must not flip it to idle mid-turn.
+            _busy_synthetic = False
         return
     if _write(sequence(state, kind=kind, msg=msg).encode("ascii")):
         _last = key
@@ -1058,8 +1063,11 @@ def _on_blocked(**kwargs) -> None:
     # on_human_input_request carries prompt. Anything else stays generic.
     text = None
     command = kwargs.get("command")
-    if isinstance(command, str) and command and len(command) <= _LONG_COMMAND:
-        text = command
+    if isinstance(command, str) and len(command) <= _LONG_COMMAND:
+        # Sanitize even a short command: a multi-line command would put a
+        # control character in msg=, and the spec makes the terminal
+        # discard the whole report.
+        text = _message_text(command)
     else:
         for key in ("description", "prompt"):
             candidate = _message_text(kwargs.get(key))

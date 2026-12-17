@@ -379,6 +379,13 @@ class Messages(unittest.TestCase):
                                 command="x" * 120, description="Install dependencies")
         blocked = [r for r in self.reports() if b"state=blocked" in r]
         self.assertEqual(self.msg_of(blocked[-1]), "Install dependencies")
+        # A multi-line command must reach the wire as its first line only:
+        # the OSC 7501 spec discards a whole report whose decoded msg holds
+        # a control character.
+        self.plugin._on_blocked(kind="approval", platform="cli",
+                                command="echo hi\necho bye", description="Two echoes")
+        blocked = [r for r in self.reports() if b"state=blocked" in r]
+        self.assertEqual(self.msg_of(blocked[-1]), "echo hi")
         # on_session_end carries no reply text: done stays without a headline.
         self.plugin._on_turn_end(platform="cli")
         done = [r for r in self.reports() if b"state=done" in r]
